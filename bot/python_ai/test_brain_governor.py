@@ -264,9 +264,13 @@ def test_premium_alarm_and_units_sanity():
 
 
 def test_instrument_brain_coverage():
-    rows = [pos(T - i * H - H, 0.0, score=None) for i in range(25)]
-    rs = {r.key: r for r in bw.readings(data(rows), T, _cfg())}
+    base = [pos(T - 72 * H - i * H - H, 0.0, score=5 if i % 5 else None) for i in range(100)]   # 80% normally
+    out = [pos(T - i * H - H, 0.0, score=None) for i in range(25)]                              # brain down
+    rs = {r.key: r for r in bw.readings(data(base + out), T, _cfg())}
     assert rs["instrument:swt low_score"].cond and "brain judged" in rs["instrument:swt low_score"].value
+    normal = [pos(T - i * H - H, 0.0, score=5 if i % 5 else None) for i in range(25)]           # 80% now too
+    rs = {r.key: r for r in bw.readings(data(base + normal), T, _cfg())}
+    assert not rs["instrument:swt low_score"].cond                    # skips by design are not a failure
 
 
 def test_instrument_qsim_coverage_relative():

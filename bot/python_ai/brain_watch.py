@@ -52,7 +52,8 @@ PREMIUM_SANE = (1 / 3, 3.0)      # ratios outside this are a units/data error, n
 HEARTBEAT = 12 * H
 HEARTBEAT_MIN_BUYS = 3
 QSIM_COVER_REL = 0.90            # qsim positions per call, 72 h vs its own baseline
-BRAIN_COVER = 0.90               # share of qsim coins with a v7 verdict
+BRAIN_COVER = 0.90               # share of qsim coins with a v7 verdict, RELATIVE to its own baseline: the brain
+                                 # skips dev-bundled 40%+ coins and stops at TRADER_BRAIN_MAX_PER_DAY by design
 BRAIN_COVER_LAG = timedelta(minutes=15)   # a coin this new may still be waiting for its verdict
 STALE_SHARE = 0.20               # share of closed qsim exits decided on a stale quote
 COVER_MIN_N = 20
@@ -247,18 +248,23 @@ def health(d: Data, ch: str, lane: str, t: datetime) -> dict:
     covb = qb / nb if nb else None
     lane_rows = [r for r in d.entered(t - WIN, t - BRAIN_COVER_LAG) if r["channel"] == ch and r["lane"] == lane]
     judged = sum(1 for r in lane_rows if r["score"] is not None and r["judged_at"] <= t)
+    base_rows = [r for r in d.entered(t - WIN - BASELINE, t - WIN) if r["channel"] == ch and r["lane"] == lane]
+    bj = sum(1 for r in base_rows if r["score"] is not None)
+    bcov = bj / len(base_rows) if base_rows else None
+    jcov = judged / len(lane_rows) if lane_rows else None
     closed = [r for r in d.entered(t - WIN, t) if r["channel"] == ch and r["lane"] == lane and closed_by(r, t)]
     stale = sum(is_stale(r) for r in closed)
     problems = []
     se = math.sqrt(covb * (1 - covb) / n72) if covb and n72 else 0.0
     if n72 >= COVER_MIN_N and cov72 is not None and covb and cov72 < QSIM_COVER_REL * covb and cov72 < covb - 2 * se:
         problems.append(f"qsim covered {cov72:.0%} of {ch} calls vs {covb:.0%} normally")
-    if len(lane_rows) >= COVER_MIN_N and judged / len(lane_rows) < BRAIN_COVER:
-        problems.append(f"brain judged {judged}/{len(lane_rows)} coins ({judged / len(lane_rows):.0%})")
+    bse = math.sqrt(bcov * (1 - bcov) / len(lane_rows)) if bcov and lane_rows else 0.0
+    if (len(lane_rows) >= COVER_MIN_N and bcov and jcov < BRAIN_COVER * bcov and jcov < bcov - 2 * bse):
+        problems.append(f"brain judged {judged}/{len(lane_rows)} coins ({jcov:.0%}) vs {bcov:.0%} normally")
     if len(closed) >= 10 and stale / len(closed) > STALE_SHARE:
         problems.append(f"{stale}/{len(closed)} exits stale (quote outage)")
     return {"ok": not problems, "problems": problems, "qsim_cov": cov72, "qsim_cov_base": covb,
-            "brain_cov": judged / len(lane_rows) if lane_rows else None, "stale": stale, "closed": len(closed)}
+            "brain_cov": jcov, "brain_cov_base": bcov, "stale": stale, "closed": len(closed)}
 
 
 # ── rank cutoff (Phase 3) ───────────────────────────────────────────────────────
