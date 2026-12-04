@@ -42,6 +42,8 @@ import position_alerts
 import wallet as _wallet
 import rpc_pool
 import lane_policy
+import brain_governor   # Phase 2 governor + drawdown brake (LIVE_GOVERNOR=off|observe|on)
+import brain_watch      # Phase 3 rank cutoff (LIVE_BRAIN_RULE=rank)
 from paper_trader import (
     TAKE_PROFIT_5X,
     TRAIL_PEAK_MIN,
@@ -434,6 +436,10 @@ LIVE_BRAIN_VERSION = int(entry_quality.env_float(os.getenv("LIVE_BRAIN_VERSION")
 LIVE_BRAIN_MAX_DEV_BUNDLED = entry_quality.env_float(os.getenv("LIVE_BRAIN_MAX_DEV_BUNDLED"), 40.0)
 LIVE_BRAIN_TIMEOUT_S = entry_quality.env_float(os.getenv("LIVE_BRAIN_TIMEOUT_S"), 10.0)
 LIVE_BRAIN_MIN_ENTRY_RATIO = entry_quality.env_float(os.getenv("LIVE_BRAIN_MIN_ENTRY_RATIO"), 0.25)
+# 2026-12-03 Phase 3: LIVE_BRAIN_RULE=score (default) buys v7 scores LIVE_BRAIN_MIN_SCORE+; =rank buys only coins in
+# v7's top RANK_K% of its recent verdicts on the lane (brain_watch.live_rank), still at LIVE_BRAIN_MIN_SCORE+.
+# Gated: replay in both halves + 7-day shadow + the user's OK before anyone sets it to rank.
+LIVE_BRAIN_RULE = os.getenv("LIVE_BRAIN_RULE", "score").strip().lower()
 # Follow qsim's exits (2026-11-23, OFF by default). Paired brain-lane trades Nov 12-23 (n=55): live
 # -5.8%/trade vs qsim +1.2%. 46 entries within 3% of qsim's tracked it (-0.3 pts); the whole gap was
 # ~6 coins live sold on a wick or a worse entry while qsim held them to the bank (MCAT, JENSEN, SEXCOIN,
@@ -538,6 +544,8 @@ def _brain_settings_problems() -> list[str]:
         bad.append(f"LIVE_BRAIN_TIMEOUT_S={LIVE_BRAIN_TIMEOUT_S:g} not in [1, 30]")
     if not LIVE_BRAIN_CHANNELS:
         bad.append("LIVE_BRAIN_CHANNELS is empty")
+    if LIVE_BRAIN_RULE not in ("score", "rank"):
+        bad.append(f"LIVE_BRAIN_RULE={LIVE_BRAIN_RULE!r} must be score or rank")
     unknown = LIVE_BRAIN_DAYS - set(_DAYS)
     if unknown:
         bad.append(f"LIVE_BRAIN_DAYS has unknown days {sorted(unknown)}")
@@ -561,6 +569,14 @@ print("[live] brain lane: "
          + (f"; SOL weather pause ON: no buys while SOL is down more than {LIVE_PAUSE_SOL_DROP_PCT:g}% over "
             f"{LIVE_PAUSE_SOL_HOURS:g} h" if LIVE_PAUSE_SOL_DROP_PCT > 0 else "; SOL weather pause off")
          if LIVE_BRAIN_LANE else "off"))
+print(f"[live] brain governor: LIVE_GOVERNOR={brain_governor.mode()}"
+      + {"on": " — live obeys lane benches and the drawdown brake (fail-closed on a stale state)",
+         "observe": " — logs what it WOULD block, buys anyway",
+         "off": " — not consulted"}[brain_governor.mode()]
+      + (f"; overrides {brain_governor.forced()}" if brain_governor.forced() else "")
+      + f"; buy rule {LIVE_BRAIN_RULE}"
+      + (f" (v{LIVE_BRAIN_VERSION} top {brain_watch.RANK_K:g}% of its last verdicts on the lane)"
+         if LIVE_BRAIN_RULE == "rank" else ""))
 if LIVE_BRAIN_LANE and LIVE_BRAIN_CHANNELS & _blocked_at_start:
     print(f"[live] WARNING: brain lane channel(s) {sorted(LIVE_BRAIN_CHANNELS & _blocked_at_start)} are in "
           f"LIVE_BLOCKED_CHANNELS — the blocked-channel guard will skip them")
@@ -1393,6 +1409,15 @@ async def open_live_position(score_result: dict, token_data: dict,
                 await _trip_circuit_breaker(total_losses, max_total, "total")
                 return False
 
+        # ── Guard 4b: drawdown brake (brain_governor, 2026-12-03) ──────────────
+        # No new entries for 24 h after live loses 2x the brain size over 72 h or two -90% trades in
+        # 24 h. Off / observe / on via LIVE_GOVERNOR; fail-closed when on and the state is unreadable.
+        _bok, _bwhy = brain_governor.brake_gate()
+        if _bwhy:
+            print(f"[live] {symbol} {'skipped' if not _bok else 'governor'} — {_bwhy}")
+        if not _bok:
+            return False
+
         # ── Guard 5: duplicate position ────────────────────────────────────────
         if not call_id or not mint:
             print(f"[live] {symbol} skipped — missing call_id or mint_address")
@@ -1487,6 +1512,32 @@ async def open_live_position(score_result: dict, token_data: dict,
                           f"(min {LIVE_BRAIN_MIN_SCORE}), dev bundled "
                           f"{'?' if _b_dev is None else f'{_b_dev:g}%'} [{_v.get('source')}, {_v.get('ms')}ms] "
                           f"call_id={call_id}")
+                    # Phase 3 rank rule, then the lane governor (2026-12-03). A brain BUY they refuse is
+                    # NO buy — never a fall-through to the regular lane rules.
+                    _cat = db.get_call_skip_reason(call_id) or "none"
+                    _tiers = brain_watch.coin_tiers(_b_score, {"rule": LIVE_BRAIN_RULE,
+                                                               "min_score": LIVE_BRAIN_MIN_SCORE})
+                    if LIVE_BRAIN_RULE == "rank":
+                        try:
+                            _rk = brain_watch.live_rank(call_id, channel_handle, _cat, LIVE_BRAIN_VERSION)
+                        except Exception as _re:
+                            db.safe_rollback()
+                            print(f"[live] {symbol} brain lane: rank check failed ({type(_re).__name__}: "
+                                  f"{str(_re)[:120]}) — no buy call_id={call_id}")
+                            return False
+                        _sa = _rk.get("share_above")
+                        print(f"[live] {symbol} brain lane rank: "
+                              + (f"fallback to fixed {brain_watch.RANK_FALLBACK_SCORE}+ ({_rk['ref_n']} verdicts)"
+                                 if _rk["fallback"] else f"{_sa:.1%} of {_rk['ref_n']} recent verdicts rank higher "
+                                 f"(buy under {_rk['k']:g}%)") + f" — {'BUY' if _rk['buy'] else 'no buy'}")
+                        if not _rk["buy"]:
+                            return False
+                    _gok, _gwhy = brain_governor.unit_gate(channel_handle, _cat, _tiers)
+                    if _gwhy:
+                        print(f"[live] {symbol} brain lane: {'no buy' if not _gok else 'governor'} — {_gwhy} "
+                              f"call_id={call_id}")
+                    if not _gok:
+                        return False
                 else:
                     print(f"[live] {symbol} brain lane: no buy — "
                           f"{'score ' + str(_b_score) + '/10' if _b_score is not None else 'no verdict'} "

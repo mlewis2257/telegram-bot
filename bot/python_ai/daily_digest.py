@@ -362,7 +362,15 @@ def playbook(day: str) -> dict:
     return {"channels": out}
 
 
-SECTIONS = [("lane_health", lane_health), ("paired", paired), ("swt", swt), ("bank_brain", bank_brain),
+def governor(day: str) -> dict:
+    """Phase 1-3 watch (brain_governor.py): alarms vs thresholds, unit states, the day's governor events,
+    live P&L, the rank-cutoff shadow. Judged at the end of the Pacific day (or now, if earlier)."""
+    import brain_governor
+    end = datetime.combine(date.fromisoformat(day) + timedelta(days=1), datetime.min.time(), ZoneInfo(TZ))
+    return brain_governor.report(min(end.astimezone(ZoneInfo("UTC")), datetime.now(ZoneInfo("UTC"))))
+
+
+SECTIONS = [("governor", governor), ("lane_health", lane_health), ("paired", paired), ("swt", swt), ("bank_brain", bank_brain),
             ("exit_watch", exit_watch),
             ("exit_manager", exit_manager),
             ("grok_bank", grok_bank),
@@ -400,9 +408,47 @@ def rate(r: dict | None, key: str = "ran") -> str:
     return f"{r[key]:.0f}% ({r['n']})"
 
 
+def gov_text(g: dict) -> list[str]:
+    if not g:
+        return []
+    if "error" in g:
+        return [f"Governor: error {g['error']}", ""]
+    firing = [r for r in g["readings"] if r.cond]
+    L = [f"Governor ({g['mode']}{', overrides ' + str(g['forced']) if g['forced'] else ''}; buy rule {g['rule']}):"]
+    b = g.get("brake") or {}
+    if b.get("paused_until"):
+        L.append(f"  BRAKE ON until {b['paused_until']:%m-%d %H:%M} UTC")
+    for u in g["units"]:
+        if u["live"] or u["state"] != "active":
+            L.append(f"  {u['unit']}{' [LIVE]' if u['live'] else ''}: {u['state'].upper()}"
+                     + (f" — 72 h BUYs {pct_g(u['detail'].get('b72'))}" if u["detail"] else ""))
+    for at, kind, unit, a, z, mode, det in g["events"]:
+        if kind != "alarm":
+            L.append(f"  {at:%H:%M} UTC {kind}: {unit} {a or ''} -> {z or ''} {(det or {}).get('why', '')}")
+    L.append(f"  Alarms on now: {len(firing)} of {len(g['readings'])}"
+             + ("" if not firing else " — " + "; ".join(f"{r.key} {r.value}" for r in firing)))
+    for x in g.get("blockers") or []:
+        L.append(f"  Blocker: {x}")
+    l1, l3 = g["live"]["day"], g["live"]["3d"]
+    L.append(f"  Live P&L: last 24 h {l1[0]:+.3f} SOL ({l1[1]} trades) · 3 days {l3[0]:+.3f} SOL ({l3[1]})")
+    rk = g.get("rank")
+    if rk:
+        L.append(f"  Rank-cutoff shadow since {rk['since']:%m-%d}: " + " · ".join(
+            f"{lab} top-K {pct_g(x['rank'])} vs 7+ {pct_g(x['7+'])}" for lab, x in rk["lanes"].items()))
+    return L + [""]
+
+
+def pct_g(p: dict | None) -> str:
+    """brain_watch.perf dicts use 'pct'."""
+    if not p or not p.get("n"):
+        return "— (0)"
+    return f"{p['pct']:+.0f}% ({p['n']})"
+
+
 def text(d: dict) -> str:
     day = date.fromisoformat(d["day"])
     L = [f"🧠 Brain daily — {day:%a %b %-d} (Pacific)", ""]
+    L += gov_text(d.get("governor", {}))
     lh = d.get("lane_health", {})
     if "error" in lh:
         L += [f"Lane health: error {lh['error']}", ""]
@@ -663,6 +709,54 @@ def _kpi(label: str, value: str, sub: str, cls: str = "") -> str:
             f'<div class=s>{sub}</div></div>')
 
 
+def gov_html(g: dict) -> str:
+    if not g:
+        return ""
+    o = [f"<section><div class=hd><h2>Governor &amp; alarms</h2><span class=pill>{_e(g.get('mode', '?'))}</span>"
+         "</div><p class=lede>Phase 1-3 watch: each alarm's reading next to its rule, each unit's state "
+         "(qsim, last 72 h), and what the governor did today. Thresholds are fixed in brain_watch.py.</p>"]
+    if _err(g):
+        return "".join(o) + _err(g) + "</section>"
+    b = g.get("brake") or {}
+    if b.get("paused_until"):
+        o.append(f"<p class=err>Drawdown brake ON until {b['paused_until']:%b %-d %H:%M} UTC</p>")
+    for x in g.get("blockers") or []:
+        o.append(f"<p class=err>{_e(x)}</p>")
+    o.append("<table class=rows>" + _group("Units"))
+    for u in g["units"]:
+        b72 = (u["detail"] or {}).get("b72") or {}
+        val = b72.get("pct") if b72.get("n") else None
+        cls = "win" if u["state"] == "active" else ""
+        sub = (" · LIVE" if u["live"] else "") + (" · frozen" if (u["detail"] or {}).get("frozen") else "")
+        o.append(f"<tr><td class=lab>{_e(u['unit'])}<span class=sub>{_e(sub)}</span>"
+                 f"<span class='pill {cls}'>{_e(u['state'])}</span></td><td class=bar>{_dbar(val)}</td>"
+                 f"<td class='val {_cls(val)}'>{_fmt(val)}</td><td class=cnt>{b72.get('n', 0)} BUYs 72 h</td></tr>")
+    o.append(_group("Alarms"))
+    for r in g["readings"]:
+        o.append(f"<tr><td class=lab>{_e(r.key)}<span class=sub>{_e(r.threshold)}</span></td><td class=bar></td>"
+                 f"<td class='val {'neg' if r.cond else 'pos'}'>{'ON' if r.cond else 'ok'}</td>"
+                 f"<td class=cnt>{_e(r.value)}</td></tr>")
+    ev = [e for e in g["events"]]
+    if ev:
+        o.append(_group("Last 24 h"))
+        for at, kind, unit, a, z, mode, det in ev:
+            what = (det or {}).get("why") or (det or {}).get("value") or ""
+            o.append(f"<tr><td class=lab>{at:%H:%M} UTC {_e(kind)}<span class=sub>{_e(unit or '')}</span></td>"
+                     f"<td class=bar></td><td class=val>{_e(z or '')}</td><td class=cnt>{_e(what)}</td></tr>")
+    rk = g.get("rank")
+    if rk:
+        o.append(_group(f"Rank-cutoff shadow since {rk['since']:%b %-d} (qsim)"))
+        for lab, x in rk["lanes"].items():
+            for k in ("rank", "7+", "6+"):
+                p = x[k]
+                o.append(_pnl_row(f"{lab} {'top-K' if k == 'rank' else k}",
+                                  {"n": p["n"], "pnl_pct": p["pct"], "banks": p["banks"], "rugs": p["rugs"]}))
+    l1, l3 = g["live"]["day"], g["live"]["3d"]
+    o.append(f"</table><p class=lede>Live P&amp;L: last 24 h {l1[0]:+.3f} SOL ({l1[1]} trades) · "
+             f"3 days {l3[0]:+.3f} SOL ({l3[1]} trades)</p></section>")
+    return "".join(o)
+
+
 def render_html(d: dict) -> str:
     day = date.fromisoformat(d["day"])
     p, s, b, g, m, sp = (d.get(k, {}) for k in ("paired", "swt", "bank_brain", "grok_bank", "market", "spend"))
@@ -697,6 +791,8 @@ def render_html(d: dict) -> str:
         kp.append(_kpi("API spend", f"${sp['anthropic'] + sp['xai']:.2f}",
                        f"Anthropic ${sp['anthropic']:.2f} · xAI ${sp['xai']:.2f}"))
     out.append(f"<div class=kpis>{''.join(kp)}</div>")
+
+    out.append(gov_html(d.get("governor", {})))
 
     lh = d.get("lane_health", {})
     if lh:
