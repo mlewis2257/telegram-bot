@@ -195,10 +195,14 @@ def perf(rows: list[dict]) -> dict:
     """n / P&L % of SOL in / banks / rugs over closed rows. Rugs count in full; they are real losses."""
     n = len(rows)
     if not n:
-        return {"n": 0, "pct": None, "banks": 0, "rugs": 0, "sol": 0.0}
+        return {"n": 0, "pct": None, "banks": 0, "rugs": 0, "sol": 0.0, "se": None}
     s_in = sum(r["sol_in"] for r in rows)
     pnl = sum(r["sol_out"] - r["sol_in"] for r in rows)
-    return {"n": n, "pct": pnl / s_in * 100 if s_in else None, "sol": pnl,
+    each = [(r["sol_out"] - r["sol_in"]) / r["sol_in"] * 100 for r in rows if r["sol_in"]]
+    m = sum(each) / len(each) if each else 0.0
+    se = (math.sqrt(sum((x - m) ** 2 for x in each) / (len(each) - 1)) / math.sqrt(len(each))
+          if len(each) > 1 else None)
+    return {"n": n, "pct": pnl / s_in * 100 if s_in else None, "sol": pnl, "se": se,
             "banks": sum("bank" in r["exit_reason"] for r in rows),
             "rugs": sum(r["sol_out"] / r["sol_in"] < 0.30 for r in rows if r["sol_in"])}
 

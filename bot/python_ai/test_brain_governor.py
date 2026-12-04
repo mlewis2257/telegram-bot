@@ -42,12 +42,12 @@ def data(prows, calls=None, live=None, model=MODEL):
 
 
 def ev_of(b72, p72=None, b7d=None):
-    z = {"n": 0, "pct": None}
+    z = {"n": 0, "pct": None, "se": None}
     return {"b72": b72, "p72": p72 or z, "b7d": b7d or b72}
 
 
-def P(n, pct):
-    return {"n": n, "pct": pct}
+def P(n, pct, se=1.0):
+    return {"n": n, "pct": pct, "se": se}
 
 
 # ── governor state machine ──────────────────────────────────────────────────────
@@ -69,6 +69,33 @@ def test_no_bench_when_ahead_of_passes():
     s = {"state": bg.ACTIVE, "since": T, "streak": 0}
     new, _ = bg.gov_step(s, ev_of(P(20, -3.0), P(40, -12.0), P(20, -3.0)), True, T)
     assert new["state"] == bg.ACTIVE
+
+
+def test_noisy_small_loss_not_benched():
+    # Nov 10 replay: 6+ at -2.1% on 19 coins (±11) behind passes by 0.4 pts — noise, not a losing lane
+    s = {"state": bg.ACTIVE, "since": T, "streak": 0}
+    ev = ev_of(P(19, -2.1, 11.0), P(40, -1.7, 7.0), P(30, 1.0, 9.0))
+    assert bg.gov_step(s, ev, True, T)[0]["state"] == bg.ACTIVE
+    assert bg.gov_step(s, ev, True, T, rule="plain")[0]["state"] == bg.BENCHED      # the plan's rule did
+
+
+def test_clear_loss_benched():
+    # Dec 1 replay: -14.9% on 36 coins (±7) — clearly below zero
+    s = {"state": bg.ACTIVE, "since": T, "streak": 0}
+    new, why = bg.gov_step(s, ev_of(P(36, -14.9, 7.0), P(60, -6.4, 6.0), P(50, -8.0, 6.0)), True, T)
+    assert new["state"] == bg.BENCHED and "clearly below 0" in why
+
+
+def test_7d_rule_needs_clear_loss():
+    s = {"state": bg.ACTIVE, "since": T, "streak": 0}
+    assert bg.gov_step(s, ev_of(P(10, 4.0), P(10, 1.0), P(26, -8.7, 10.0)), True, T)[0]["state"] == bg.ACTIVE
+
+
+def test_perf_standard_error():
+    rows = [{"sol_in": 0.05, "sol_out": 0.05 * (1 + x / 100), "exit_reason": ""} for x in (-20, 0, 20)]
+    p = bw.perf(rows)
+    assert abs(p["pct"]) < 1e-9 and abs(p["se"] - 20 / 3 ** 0.5) < 1e-6
+    assert bw.perf(rows[:1])["se"] is None
 
 
 def test_bench_on_7d_rule():

@@ -62,7 +62,12 @@ DAY = timedelta(days=1)
 # ── fixed thresholds (the plan's numbers) ───────────────────────────────────────
 BENCH_MIN_N = 15
 BENCH_7D_N = 25
-BENCH_7D_PCT = -5.0
+BENCH_7D_PCT = -5.0              # the plan's original 7 d bar (rule "plain", kept for the replay comparison)
+# 2026-12-04 replay: the plan's "average below 0 with n >= 15" benched swt 6+ on a 0.4-pt gap (Nov 10) and 7+
+# through its best stretch (Nov 13). One meme trade swings ~±50 pts, so 15 trades only pin the average to ~±13.
+# Rule "se" (default) benches only when the lane is CLEARLY losing: average + BENCH_SE standard errors < 0.
+BENCH_RULE = "se"
+BENCH_SE = 1.0
 RETURN_MIN_BENCHED = 48 * H
 RETURN_PCT = 5.0
 RETURN_LEAD = 5.0
@@ -98,8 +103,20 @@ def forced() -> dict[str, str]:
 
 # ── pure state machines ─────────────────────────────────────────────────────────
 
-def bench_trigger(ev: dict) -> str | None:
+def _clearly_below(x: dict, level: float) -> bool:
+    return x["se"] is not None and x["pct"] + BENCH_SE * x["se"] < level
+
+
+def bench_trigger(ev: dict, rule: str = BENCH_RULE) -> str | None:
     b, p, w = ev["b72"], ev["p72"], ev["b7d"]
+    if rule == "se":
+        passes = bw._f(p["pct"]) if p["n"] else "— (none)"
+        if b["n"] >= BENCH_MIN_N and _clearly_below(b, 0) and (not p["n"] or b["pct"] < p["pct"]):
+            return (f"72 h BUYs {b['pct']:+.1f}% ± {b['se']:.1f} on {b['n']} coins (clearly below 0), "
+                    f"passes {passes}")
+        if w["n"] >= BENCH_7D_N and _clearly_below(w, 0):
+            return f"7 d BUYs {w['pct']:+.1f}% ± {w['se']:.1f} on {w['n']} coins (clearly below 0)"
+        return None
     if b["n"] >= BENCH_MIN_N and b["pct"] < 0 and (not p["n"] or b["pct"] < p["pct"]):
         passes = bw._f(p["pct"]) if p["n"] else "— (none)"
         return f"72 h BUYs {b['pct']:+.1f}% on {b['n']} coins, passes {passes}"
@@ -115,12 +132,12 @@ def return_ok(ev: dict) -> bool:
             and w["n"] > 0 and w["pct"] >= 0)
 
 
-def gov_step(s: dict, ev: dict, healthy: bool, t: datetime) -> tuple[dict, str | None]:
+def gov_step(s: dict, ev: dict, healthy: bool, t: datetime, rule: str = BENCH_RULE) -> tuple[dict, str | None]:
     """One daily check of one unit. s = {"state", "since", "streak"}; returns (new state, why it moved)."""
     s = dict(s)
     if not healthy:
         return s, None                              # frozen: the ruler is broken, decide nothing
-    trig = bench_trigger(ev)
+    trig = bench_trigger(ev, rule)
     if s["state"] == ACTIVE:
         if trig:
             return {"state": BENCHED, "since": t, "streak": 0}, trig
@@ -556,26 +573,39 @@ def _load_for(t0: datetime, t1: datetime) -> bw.Data:
     return bw.load(t0 - LOAD_SPAN, t1 + 2 * DAY, cfg["version"])
 
 
-def replay_governor(t0: datetime, t1: datetime, d: bw.Data | None = None, quiet: bool = False) -> dict:
+def _bars(moves: dict) -> list[tuple[str, bool]]:
+    sw6, sw7 = moves["swt low_score 6+"], moves["swt low_score 7+"]
+    b6 = next((tt for tt, _a, b, _w in sw6 if b == BENCHED), None)
+    return [("swt low_score 6+ benched no later than Nov 30", b6 is not None and b6 < _d("2026-12-01")),
+            ("swt low_score 7+ never benched Nov 10-23",
+             not any(b == BENCHED and _d("2026-11-10") <= tt < _d("2026-11-24") for tt, _a, b, _w in sw7)),
+            ("at most 4 state changes per unit in the month", all(len(v) <= 4 for v in moves.values()))]
+
+
+def replay_governor(t0: datetime, t1: datetime, d: bw.Data | None = None, quiet: bool = False,
+                    rule: str = BENCH_RULE) -> dict:
     d = d or _load_for(t0, t1)
     states = {bw.unit_name(*u): {"state": ACTIVE, "since": t0, "streak": 0} for u in all_units()}
     moves: dict[str, list] = {n: [] for n in states}
+    frozen: dict[str, list] = {}
     t = t0.replace(hour=GOV_AT[0], minute=GOV_AT[1])
     while t < t1:
         for ch, lane, band in all_units():
             n = bw.unit_name(ch, lane, band)
             ev = bw.unit_eval(d, ch, lane, band, t)
             h = bw.health(d, ch, lane, t)
-            new, why = gov_step(states[n], ev, h["ok"], t)
+            new, why = gov_step(states[n], ev, h["ok"], t, rule)
             if why:
                 moves[n].append((t, states[n]["state"], new["state"], why))
-            if not h["ok"] and not quiet and band == "6+":
-                print(f"  {t:%m-%d} {bw.lane_name(ch, lane)} FROZEN: {'; '.join(h['problems'])}")
+            if not h["ok"] and band == "6+":
+                frozen.setdefault(bw.lane_name(ch, lane), []).append(f"{t:%m-%d}")
             states[n] = new
         t += DAY
     if not quiet:
         print(f"\nGovernor replay {t0:%Y-%m-%d} .. {t1:%Y-%m-%d} (daily at {GOV_AT[0]:02d}:{GOV_AT[1]:02d} UTC, "
-              f"brain v{d.version}, model {d.model})")
+              f"brain v{d.version}, model {d.model}, bench rule '{rule}')")
+        for lane_n, days in frozen.items():
+            print(f"  frozen {lane_n}: {len(days)} days ({', '.join(days)})")
         for n, mv in moves.items():
             if mv:
                 print(f"  {n}:")
@@ -583,17 +613,15 @@ def replay_governor(t0: datetime, t1: datetime, d: bw.Data | None = None, quiet:
                     print(f"    {tt:%m-%d}  {a} -> {b}  ({why})")
             else:
                 print(f"  {n}: no change")
-        sw6 = moves["swt low_score 6+"]
-        sw7 = moves["swt low_score 7+"]
-        b6 = next((tt for tt, _a, b, _w in sw6 if b == BENCHED), None)
-        bars = [("swt low_score 6+ benched no later than Nov 30",
-                 b6 is not None and b6 < _d("2026-12-01")),
-                ("swt low_score 7+ never benched Nov 10-23",
-                 not any(b == BENCHED and _d("2026-11-10") <= tt < _d("2026-11-24") for tt, _a, b, _w in sw7)),
-                ("at most 4 state changes per unit in the month", all(len(v) <= 4 for v in moves.values()))]
         print("\nPass bars:")
-        for lab, ok in bars:
+        for lab, ok in _bars(moves):
             print(f"  [{'PASS' if ok else 'FAIL'}] {lab}")
+        other = "plain" if rule == "se" else "se"
+        om = replay_governor(t0, t1, d, quiet=True, rule=other)
+        print(f"\nFor comparison, rule '{other}' bars: "
+              + " · ".join("PASS" if ok else "FAIL" for _lab, ok in _bars(om)) + " (same order as above)")
+        for n in ("swt low_score 6+", "swt low_score 7+"):
+            print(f"  {n}: " + (", ".join(f"{tt:%m-%d} {b}" for tt, _a, b, _w in om[n]) or "no change"))
         noise_check(d, t0, t1)
     return moves
 
@@ -613,16 +641,19 @@ def noise_check(d: bw.Data, t0: datetime, t1: datetime, sims: int = 4000) -> Non
             buys = [r for r in rows if bw.in_unit(r, tier)]
             if len(buys) < 30 or len(pas) < 30:
                 continue
-            hits = 0
+            hits = {"plain": 0, "se": 0}
+            z = {"n": 0, "pct": None, "se": None}
             for _ in range(sims):
                 b = bw.perf(rng.choices(buys, k=BENCH_MIN_N))
                 p = bw.perf(rng.choices(pas, k=3 * BENCH_MIN_N))
-                hits += b["pct"] < 0 and b["pct"] < p["pct"]
-            print(f"  {name} {tier}: period average {bw.perf(buys)['pct']:+.1f}% (n={len(buys)}) — "
-                  f"benched by chance on {hits / sims:.0%} of checks")
+                ev = {"b72": b, "p72": p, "b7d": z}
+                for r in hits:
+                    hits[r] += bench_trigger(ev, r) is not None
+            print(f"  {name} {tier}: period average {bw.perf(buys)['pct']:+.1f}% (n={len(buys)}) — benched by "
+                  f"chance on {hits['se'] / sims:.0%} of checks (rule se), {hits['plain'] / sims:.0%} (plain)")
 
 
-def replay_alarms(t0: datetime, t1: datetime, d: bw.Data | None = None) -> list:
+def replay_alarms(t0: datetime, t1: datetime, d: bw.Data | None = None, verbose: bool = False) -> list:
     d = d or _load_for(t0, t1)
     cfg = bw.live_config()
     st: dict = {}
@@ -634,8 +665,17 @@ def replay_alarms(t0: datetime, t1: datetime, d: bw.Data | None = None) -> list:
         t += H
     print(f"\nAlarm replay {t0:%Y-%m-%d} .. {t1:%Y-%m-%d} (hourly, brain v{d.version}; live settings as in "
           f"today's .env: {sorted(cfg['channels'])} {sorted(cfg['cats'])} min score {cfg['min_score']})")
-    for t, r in fires:
-        print(f"  {t:%m-%d %H:%M}  {r.key:<34} {r.value}  [{r.threshold}]")
+    if verbose:
+        for t, r in fires:
+            print(f"  {t:%m-%d %H:%M}  {r.key:<34} {r.value}  [{r.threshold}]")
+    else:                                   # one line per alarm (premium trades folded into one line)
+        groups: dict[str, list] = {}
+        for t, r in fires:
+            groups.setdefault("premium (per trade)" if r.key.startswith("premium:") else r.key, []).append((t, r))
+        print(f"  {'alarm':<34}{'fires':>6}  first        last         first reading")
+        for k, g in sorted(groups.items(), key=lambda kv: kv[1][0][0]):
+            print(f"  {k:<34}{len(g):>6}  {g[0][0]:%m-%d %H:%M}  {g[-1][0]:%m-%d %H:%M}  {g[0][1].value[:40]}")
+        print("  (--verbose lists every fire)")
     first_br = next((t for t, r in fires if r.key == "buy_rate:swt low_score"), None)
     drift_good = [r for t, r in fires if r.kind == "drift" and _d("2026-11-10") <= t < _d("2026-11-24")
                   and (r.key.endswith("swt low_score") or "swt low_score " in r.key or r.key == "live_gap")]
@@ -767,7 +807,10 @@ if __name__ == "__main__":
                          ("--replay-rank", replay_rank), ("--replay-brake", replay_brake)):
             if flag in a:
                 i = a.index(flag)
-                fn(_d(a[i + 1]), _d(a[i + 2]))
+                if fn is replay_alarms:
+                    fn(_d(a[i + 1]), _d(a[i + 2]), verbose="--verbose" in a)
+                else:
+                    fn(_d(a[i + 1]), _d(a[i + 2]))
                 break
         else:
             print(__doc__)
