@@ -104,10 +104,18 @@ def test_bench_on_7d_rule():
     assert new["state"] == bg.BENCHED and "7 d" in why
 
 
-def test_frozen_when_unhealthy():
+def test_degraded_instruments_bench_but_never_return():
     s = {"state": bg.ACTIVE, "since": T, "streak": 0}
     new, why = bg.gov_step(s, ev_of(P(30, -30.0), P(30, 5.0)), False, T)
-    assert new == s and why is None
+    assert new["state"] == bg.BENCHED and "degraded" in why
+    calm = ev_of(P(30, 3.0), P(30, 1.0))
+    assert bg.gov_step(s, calm, False, T) == (s, None)
+    good = ev_of(P(20, 12.0), P(30, 1.0), P(30, 3.0))
+    b = {"state": bg.BENCHED, "since": T, "streak": 1}
+    new, why = bg.gov_step(b, good, False, T + 96 * H)
+    assert new["state"] == bg.BENCHED and new["streak"] == 0 and why is None
+    p = {"state": bg.PROBATION_S, "since": T, "streak": 0}
+    assert bg.gov_step(p, calm, False, T + 96 * H)[0]["state"] == bg.PROBATION_S   # no promotion while degraded
 
 
 def test_return_needs_48h_and_two_checks():

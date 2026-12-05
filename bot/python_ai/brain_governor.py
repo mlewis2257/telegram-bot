@@ -14,7 +14,7 @@ This process watches and, when switched on, stops live by itself:
                                 the PASSes, 7 d average >= 0 — on 2 daily checks in a row
         Probation -> Active     3 days with no bench trigger
         Probation -> Benched    any bench trigger (the 48 h clock restarts)
-    A lane whose instruments fail (brain_watch.health) is FROZEN: no bench, no return.
+    A lane whose instruments fail (brain_watch.health) can still be benched but never returned.
   * DRAWDOWN BRAKE (hourly, Phase 2): no new live entries for 24 h when realized live P&L over 72 h is
     below -2x LIVE_BRAIN_SIZE_SOL, or two live trades closed at -90% or worse within 24 h. Released
     after 24 h only if every live unit is passing the governor; otherwise re-checked daily. Losses
@@ -135,9 +135,15 @@ def return_ok(ev: dict) -> bool:
 def gov_step(s: dict, ev: dict, healthy: bool, t: datetime, rule: str = BENCH_RULE) -> tuple[dict, str | None]:
     """One daily check of one unit. s = {"state", "since", "streak"}; returns (new state, why it moved)."""
     s = dict(s)
-    if not healthy:
-        return s, None                              # frozen: the ruler is broken, decide nothing
     trig = bench_trigger(ev, rule)
+    if not healthy:
+        # Instruments degraded: quick to cut, slow to add. Benching stays allowed (stale exits are already
+        # left out of the stats); returning is blocked. 2026-12-04 replay: a full freeze kept swt 6+ active
+        # through Nov 26-28, when the brain's daily cap thinned its verdicts exactly as the 6s turned.
+        if trig and s["state"] in (ACTIVE, PROBATION_S):
+            return {"state": BENCHED, "since": t, "streak": 0}, trig + " [instruments degraded]"
+        s["streak"] = 0
+        return s, None
     if s["state"] == ACTIVE:
         if trig:
             return {"state": BENCHED, "since": t, "streak": 0}, trig
@@ -605,7 +611,7 @@ def replay_governor(t0: datetime, t1: datetime, d: bw.Data | None = None, quiet:
         print(f"\nGovernor replay {t0:%Y-%m-%d} .. {t1:%Y-%m-%d} (daily at {GOV_AT[0]:02d}:{GOV_AT[1]:02d} UTC, "
               f"brain v{d.version}, model {d.model}, bench rule '{rule}')")
         for lane_n, days in frozen.items():
-            print(f"  frozen {lane_n}: {len(days)} days ({', '.join(days)})")
+            print(f"  degraded {lane_n} (bench only, no return): {len(days)} days ({', '.join(days)})")
         for n, mv in moves.items():
             if mv:
                 print(f"  {n}:")
