@@ -236,11 +236,21 @@ def test_drift_needs_two_readings_and_repeat_limit():
     st = {}
     r = bw.Reading("x", "drift", True, "v", "t")
     assert bw.step_alarms(st, [r], T) == []
-    assert bw.step_alarms(st, [r], T + H) == [r]
-    assert bw.step_alarms(st, [r], T + 2 * H) == []               # within 6 h
-    assert bw.step_alarms(st, [r], T + 7 * H) == [r]
+    assert bw.step_alarms(st, [r], T + H) == [r] and r.new
+    assert bw.step_alarms(st, [r], T + 7 * H) == []               # still on: daily, not every 6 h
+    assert bw.step_alarms(st, [r], T + 25 * H) == [r] and not r.new
     i = bw.Reading("y", "instant", True, "v", "t")
     assert bw.step_alarms(st, [i], T) == [i]
+
+
+def test_new_episode_fires_at_once_with_flicker_guard():
+    st = {}
+    on, off = bw.Reading("x", "instant", True, "v", "t"), bw.Reading("x", "instant", False, "v", "t")
+    assert bw.step_alarms(st, [on], T) == [on]
+    bw.step_alarms(st, [off], T + H)
+    assert bw.step_alarms(st, [on], T + 2 * H) == []              # flicker inside 6 h
+    bw.step_alarms(st, [off], T + 3 * H)
+    assert bw.step_alarms(st, [on], T + 8 * H) == [on] and on.new  # a new episode, 8 h later: at once
 
 
 def test_drift_streak_resets():
@@ -271,6 +281,31 @@ def test_buy_rate_alarm_quiet_when_flat():
     now_ = [pos(T - i * H - H, 0.0, score=6 if i % 8 == 0 else 4) for i in range(30)]
     rs = {r.key: r for r in bw.readings(data(base + now_), T, _cfg())}
     assert not rs["buy_rate:swt low_score"].cond
+
+
+def test_lane_alarm_uses_the_governor_test():
+    passes = [pos(T - i * H - 2 * H, 5.0, score=4) for i in range(10)]
+    noisy = [pos(T - i * H - 2 * H, (-60.0 if i % 2 else 56.0), score=7) for i in range(20)]     # -2%, big SE
+    rs = {r.key: r for r in bw.readings(data(passes + noisy), T, _cfg(min_score=7))}
+    assert not rs["lane:swt low_score 7+"].cond
+    steady = [pos(T - i * H - 2 * H, -20.0 - (i % 3), score=7) for i in range(20)]               # clearly below
+    rs = {r.key: r for r in bw.readings(data(passes + steady), T, _cfg(min_score=7))}
+    assert rs["lane:swt low_score 7+"].cond and "clearly below 0" in rs["lane:swt low_score 7+"].text
+
+
+def _calib_rows(t0, t1, n, banks, p2=30):
+    step = (t1 - t0) / (n + 1)
+    return [pos(t0 + step * (i + 1), 100.0 if i < banks else -30.0, score=7, p2=p2) for i in range(n)]
+
+
+def test_calib_alarm_is_relative_to_its_normal():
+    base = _calib_rows(T - bw.WEEK - bw.BASELINE, T - bw.WEEK, 40, 6)          # says 30, banks 15%: gap 15
+    same = _calib_rows(T - bw.WEEK, T - 2 * H, 30, 5)                           # gap ~13: v7's normal
+    rs = {r.key: r for r in bw.readings(data(base + same), T, _cfg())}
+    assert not rs["calib:swt low_score"].cond
+    worse = _calib_rows(T - bw.WEEK, T - 2 * H, 30, 0)                          # gap 30: +15 over normal
+    rs = {r.key: r for r in bw.readings(data(base + worse), T, _cfg())}
+    assert rs["calib:swt low_score"].cond
 
 
 def _live(call_id, entry, pnl_pct=None, fill=None):

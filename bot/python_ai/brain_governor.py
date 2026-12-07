@@ -104,19 +104,13 @@ def forced() -> dict[str, str]:
 # ── pure state machines ─────────────────────────────────────────────────────────
 
 def _clearly_below(x: dict, level: float) -> bool:
-    return x["se"] is not None and x["pct"] + BENCH_SE * x["se"] < level
+    return bw.clearly_below(x, level, BENCH_SE)
 
 
 def bench_trigger(ev: dict, rule: str = BENCH_RULE) -> str | None:
     b, p, w = ev["b72"], ev["p72"], ev["b7d"]
     if rule == "se":
-        passes = bw._f(p["pct"]) if p["n"] else "— (none)"
-        if b["n"] >= BENCH_MIN_N and _clearly_below(b, 0) and (not p["n"] or b["pct"] < p["pct"]):
-            return (f"72 h BUYs {b['pct']:+.1f}% ± {b['se']:.1f} on {b['n']} coins (clearly below 0), "
-                    f"passes {passes}")
-        if w["n"] >= BENCH_7D_N and _clearly_below(w, 0):
-            return f"7 d BUYs {w['pct']:+.1f}% ± {w['se']:.1f} on {w['n']} coins (clearly below 0)"
-        return None
+        return bw.clearly_losing(ev, BENCH_MIN_N, BENCH_7D_N, BENCH_SE)
     if b["n"] >= BENCH_MIN_N and b["pct"] < 0 and (not p["n"] or b["pct"] < p["pct"]):
         passes = bw._f(p["pct"]) if p["n"] else "— (none)"
         return f"72 h BUYs {b['pct']:+.1f}% on {b['n']} coins, passes {passes}"
@@ -368,7 +362,8 @@ def run_hourly(t: datetime | None = None, dry: bool = False) -> dict:
             log_event("alarm", r.key, None, None, {"value": r.value, "threshold": r.threshold, "text": r.text})
         db.get_conn().commit()
         for r in fired:
-            _alert(f"brain_alarm:{r.key}", f"⚠️ Brain alarm — {r.text}\n({r.value}; rule: {r.threshold})")
+            _alert(f"brain_alarm:{r.key}", f"⚠️ Brain alarm{'' if r.new else ' (still on)'} — {r.text}\n"
+                                           f"({r.value}; rule: {r.threshold})")
 
     # governor, once a day
     newest = max((s["computed_at"] for u, s in states.items() if u != "brake"), default=None)
@@ -678,19 +673,21 @@ def replay_alarms(t0: datetime, t1: datetime, d: bw.Data | None = None, verbose:
         groups: dict[str, list] = {}
         for t, r in fires:
             groups.setdefault("premium (per trade)" if r.key.startswith("premium:") else r.key, []).append((t, r))
-        print(f"  {'alarm':<34}{'fires':>6}  first        last         first reading")
+        print(f"  {'alarm':<34}{'episodes':>9}{'fires':>6}  first        last         first reading")
         for k, g in sorted(groups.items(), key=lambda kv: kv[1][0][0]):
-            print(f"  {k:<34}{len(g):>6}  {g[0][0]:%m-%d %H:%M}  {g[-1][0]:%m-%d %H:%M}  {g[0][1].value[:40]}")
+            eps = sum(r.new for _t, r in g)
+            print(f"  {k:<34}{eps:>9}{len(g):>6}  {g[0][0]:%m-%d %H:%M}  {g[-1][0]:%m-%d %H:%M}  "
+                  f"{g[0][1].value[:40]}")
         print("  (--verbose lists every fire)")
     first_br = next((t for t, r in fires if r.key == "buy_rate:swt low_score"), None)
-    drift_good = [r for t, r in fires if r.kind == "drift" and _d("2026-11-10") <= t < _d("2026-11-24")
+    drift_good = [r for t, r in fires if r.kind == "drift" and r.new and _d("2026-11-10") <= t < _d("2026-11-24")
                   and (r.key.endswith("swt low_score") or "swt low_score " in r.key or r.key == "live_gap")]
     print("\nPass bars:")
     print(f"  [{'PASS' if first_br and first_br < _d('2026-11-29') else 'FAIL'}] BUY-rate alarm (swt low_score) "
           f"fires by Nov 28 — first: {first_br:%m-%d %H:%M}" if first_br else
           "  [FAIL] BUY-rate alarm (swt low_score) never fired")
-    print(f"  [{'PASS' if len(drift_good) <= 3 else 'FAIL'}] at most 3 drift alarms on the live lane in "
-          f"Nov 10-23 — {len(drift_good)}")
+    print(f"  [{'PASS' if len(drift_good) <= 3 else 'FAIL'}] at most 3 drift alarm episodes on the live lane in "
+          f"Nov 10-23 — {len(drift_good)}" + (f": {', '.join(sorted({r.key for r in drift_good}))}" if drift_good else ""))
     return fires
 
 

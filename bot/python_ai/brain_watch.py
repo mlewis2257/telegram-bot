@@ -207,6 +207,26 @@ def perf(rows: list[dict]) -> dict:
             "rugs": sum(r["sol_out"] / r["sol_in"] < 0.30 for r in rows if r["sol_in"])}
 
 
+LOSE_SE = 1.0                    # "clearly losing": average + 1 SE below 0
+LOSE_7D_N = 25
+
+
+def clearly_below(x: dict, level: float, k: float = LOSE_SE) -> bool:
+    return x["se"] is not None and x["pct"] + k * x["se"] < level
+
+
+def clearly_losing(ev: dict, min_n: int = 15, n7d: int = LOSE_7D_N, k: float = LOSE_SE) -> str | None:
+    """The governor's bench test, shared with the lane alarm so the two can never disagree:
+    72 h BUYs clearly below 0 and behind the passes, or 7 d BUYs clearly below 0."""
+    b, p, w = ev["b72"], ev["p72"], ev["b7d"]
+    passes = _f(p["pct"]) if p["n"] else "— (none)"
+    if b["n"] >= min_n and clearly_below(b, 0, k) and (not p["n"] or b["pct"] < p["pct"]):
+        return f"72 h BUYs {b['pct']:+.1f}% ± {b['se']:.1f} on {b['n']} coins (clearly below 0), passes {passes}"
+    if w["n"] >= n7d and clearly_below(w, 0, k):
+        return f"7 d BUYs {w['pct']:+.1f}% ± {w['se']:.1f} on {w['n']} coins (clearly below 0)"
+    return None
+
+
 def band_of(score: int | None) -> str | None:
     if score is None:
         return None
@@ -349,7 +369,8 @@ class Reading:
     value: str          # the measured value, for the report
     threshold: str      # the rule, for the report
     text: str = ""      # the alert text when it fires
-    repeat: timedelta = 6 * H
+    repeat: timedelta = 24 * H   # a condition that stays on re-announces at most this often
+    new: bool = False   # set by step_alarms: True when this fire starts a new episode
 
 
 def live_config() -> dict:
@@ -433,18 +454,26 @@ def readings(d: Data, t: datetime, cfg: dict, blockers: list[str] | None = None)
                                    f"{m:.1f} vs {mb:.1f}", f"moves > {P2X_DRIFT_PTS:g} pts",
                                    f"{name}: v{d.version} average p_2x {m:.1f} in 72 h vs {mb:.1f} before "
                                    f"({m - mb:+.1f} pts)."))
-        # 3. calibration gap (7 days of closed BUYs)
-        buys = [r for r in d.entered(t - WEEK, t) if r["channel"] == ch and r["lane"] == lane
-                and r["score"] is not None and r["score"] >= BUY_MIN and r["p_2x"] is not None
-                and closed_by(r, t) and not is_stale(r)]
-        if len(buys) >= CALIB_MIN_N:
-            pred = sum(r["p_2x"] for r in buys) / len(buys)
-            act = sum("bank" in r["exit_reason"] for r in buys) / len(buys) * 100
-            out.append(Reading(f"calib:{name}", "drift", pred - act > CALIB_GAP_PTS,
-                               f"says {pred:.0f}%, banked {act:.0f}% (n={len(buys)})",
-                               f"gap > {CALIB_GAP_PTS:g} pts",
+        # 3. calibration gap vs its OWN normal: v7 always overpromises, so the alarm is the gap growing
+        def gap(t0, t1):
+            rows = [r for r in d.entered(t0, t1) if r["channel"] == ch and r["lane"] == lane
+                    and r["score"] is not None and r["score"] >= BUY_MIN and r["p_2x"] is not None
+                    and closed_by(r, t) and not is_stale(r)]
+            if not rows:
+                return None, None, 0
+            pred = sum(r["p_2x"] for r in rows) / len(rows)
+            act = sum("bank" in r["exit_reason"] for r in rows) / len(rows) * 100
+            return pred, act, len(rows)
+        pred, act, n = gap(t - WEEK, t)
+        bpred, bact, bn = gap(t - WEEK - BASELINE, t - WEEK)
+        if n >= CALIB_MIN_N and bn >= CALIB_MIN_N:
+            g, bg = pred - act, bpred - bact
+            out.append(Reading(f"calib:{name}", "drift", g - bg > CALIB_GAP_PTS,
+                               f"gap {g:+.0f} pts (says {pred:.0f}%, banked {act:.0f}%, n={n}) vs normal {bg:+.0f}",
+                               f"gap grows > {CALIB_GAP_PTS:g} pts over its 14 d normal",
                                f"{name}: v{d.version} BUYs promised a {pred:.0f}% 2x chance over 7 days and "
-                               f"{act:.0f}% banked (n={len(buys)})."))
+                               f"{act:.0f}% banked (n={n}) — a {g:.0f}-pt overpromise vs its normal {bg:.0f}. "
+                               f"The brain is more wrong than usual."))
         # 8. instrument health (fires at once)
         h = health(d, ch, lane, t)
         out.append(Reading(f"instrument:{name}", "instant", not h["ok"], "; ".join(h["problems"]) or "ok",
@@ -455,13 +484,14 @@ def readings(d: Data, t: datetime, cfg: dict, blockers: list[str] | None = None)
     for ch, lane, band in live_units(cfg):
         ev = unit_eval(d, ch, lane, band, t)
         b, p = ev["b72"], ev["p72"]
-        if b["n"] >= LANE_MIN_N:
-            cond = b["pct"] < 0 or (p["n"] and b["pct"] < p["pct"])
-            out.append(Reading(f"lane:{unit_name(ch, lane, band)}", "drift", bool(cond),
-                               f"BUY {_f(b['pct'])} (n={b['n']}) vs pass {_f(p['pct'])}",
-                               "BUYs below 0 or behind PASSes, n >= 15",
-                               f"{unit_name(ch, lane, band)} (LIVE): qsim BUYs {_f(b['pct'])} on {b['n']} coins in "
-                               f"72 h vs passes {_f(p['pct'])}."))
+        if b["n"] >= LANE_MIN_N or ev["b7d"]["n"] >= LOSE_7D_N:
+            why = clearly_losing(ev, LANE_MIN_N)
+            se = f" ± {b['se']:.1f}" if b["se"] is not None else ""
+            out.append(Reading(f"lane:{unit_name(ch, lane, band)}", "drift", why is not None,
+                               f"BUY {_f(b['pct'])}{se} (n={b['n']}) vs pass {_f(p['pct'])}",
+                               "clearly losing (the governor's bench test)",
+                               f"{unit_name(ch, lane, band)} (LIVE): {why}. The governor will bench it at the "
+                               f"next daily check if this holds."))
     # 5. live vs qsim on paired trades (7 days; Saturday entries left out)
     byc = {r["call_id"]: r for r in d.pos}
     pairs = [(lv, byc[lv["call_id"]]) for lv in d.live
@@ -512,15 +542,25 @@ class AlarmState:
     last_fired: datetime | None = None
 
 
+REARM = 6 * H    # a new episode fires at once, unless the last fire was this recent (flicker guard)
+
+
 def step_alarms(states: dict[str, AlarmState], rs: list[Reading], t: datetime) -> list[Reading]:
-    """Noise control. Drift alarms need 2 readings in a row; any alarm repeats at most once per its
-    repeat window. Mutates `states`; returns the readings that fire now."""
+    """Noise control. Drift alarms need 2 readings in a row. A NEW episode (the condition had cleared)
+    fires at once, unless the alarm fired within REARM; a condition that stays on re-announces at most
+    once per its repeat window (daily; the nightly report shows it anyway). Mutates `states`; returns the
+    readings that fire now, each with .new set."""
     fired = []
     for r in rs:
         s = states.setdefault(r.key, AlarmState())
         s.streak = s.streak + 1 if r.cond else 0
-        due = s.streak >= (2 if r.kind == "drift" else 1)
-        if due and (s.last_fired is None or t - s.last_fired >= r.repeat):
+        need = 2 if r.kind == "drift" else 1
+        if s.streak < need:
+            continue
+        since = None if s.last_fired is None else t - s.last_fired
+        start = s.streak == need
+        if since is None or (start and since >= min(REARM, r.repeat)) or since >= r.repeat:
+            r.new = start or since is None
             s.last_fired = t
             fired.append(r)
     return fired
