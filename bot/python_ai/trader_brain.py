@@ -65,6 +65,13 @@ CHANNELS = [c.strip().lstrip("@") for c in
 DELAY_SECS = float(os.getenv("TRADER_BRAIN_DELAY_SECS", "45"))
 MAX_PER_DAY = int(os.getenv("TRADER_BRAIN_MAX_PER_DAY", "150"))
 MAX_USD_PER_DAY = float(os.getenv("TRADER_BRAIN_MAX_USD_PER_DAY", "1.0"))
+# 2026-12-09 (learning-loop Phase 0): judge the PRIORITY channel first. On busy solearly days the shared
+# daily cap ran out and left ~29% of swt coins (the live lane) without a verdict. Each pass now judges
+# priority-channel work first, and the last PRIORITY_RESERVE judgements of the day (and the same share of
+# the $ cap) are kept for it: other channels stop at MAX_PER_DAY - PRIORITY_RESERVE. Reserve 0 = old way.
+PRIORITY_CHANNELS = {c.strip().lstrip("@") for c in
+                     os.getenv("TRADER_BRAIN_PRIORITY", "solwhaletrending").split(",") if c.strip()}
+PRIORITY_RESERVE = max(0, min(int(os.getenv("TRADER_BRAIN_PRIORITY_RESERVE", "50")), MAX_PER_DAY))
 # $ per million tokens (input, output). Defaults are Haiku 4.5; set both when changing model.
 PRICE_IN = float(os.getenv("TRADER_BRAIN_PRICE_IN", "1.0"))
 PRICE_OUT = float(os.getenv("TRADER_BRAIN_PRICE_OUT", "5.0"))
@@ -229,6 +236,7 @@ _day = None
 _n_today = 0
 _usd_today = 0.0
 _capped_noted = False
+_reserve_noted = False
 _failed: dict[int, int] = {}
 # Out of credit / bad key: alert, then pause BILLING_PAUSE_S instead of failing every coin (a coin
 # that fails twice is never retried, so an outage would also wipe out that stretch of data).
@@ -1699,6 +1707,28 @@ def due_entry() -> list[tuple[int, int]]:
     return out
 
 
+def _priority_ids(call_ids: list[int]) -> set[int]:
+    """The call_ids (of this pass's work) that belong to a priority channel."""
+    if not PRIORITY_CHANNELS or not call_ids:
+        return set()
+    db.safe_rollback()
+    with db.get_conn().cursor() as cur:
+        cur.execute("""SELECT DISTINCT call_id FROM qsim_positions
+                       WHERE call_id = ANY(%s) AND channel_handle = ANY(%s)""",
+                    (list(set(call_ids)), list(PRIORITY_CHANNELS)))
+        out = {r[0] for r in cur.fetchall()}
+    db.safe_rollback()
+    return out
+
+
+def held_for_priority(n_today: int, usd_today: float) -> bool:
+    """True once a non-priority judgement would eat into the priority reserve."""
+    if not PRIORITY_RESERVE:
+        return False
+    share = PRIORITY_RESERVE / MAX_PER_DAY if MAX_PER_DAY else 0.0
+    return n_today >= MAX_PER_DAY - PRIORITY_RESERVE or usd_today >= MAX_USD_PER_DAY * (1 - share)
+
+
 def _int(v):
     try:
         return int(v)
@@ -1882,7 +1912,7 @@ def check_credit() -> str:
 
 
 def run() -> None:
-    global _day, _n_today, _usd_today, _capped_noted
+    global _day, _n_today, _usd_today, _capped_noted, _reserve_noted
     global API_KEY
     if not API_KEY:
         # Wait instead of exiting: an exit makes pm2 restart it in a tight loop.
@@ -1904,6 +1934,9 @@ def run() -> None:
     print(f"[trader_brain] cost switches: plan call {plan_txt}; "
           + (f"skipping coins with dev bundled >= {SKIP_DEV_BUNDLED:g}% (TRADER_BRAIN_SKIP_DEV_BUNDLED)"
              if SKIP_DEV_BUNDLED > 0 else "judging every coin (TRADER_BRAIN_SKIP_DEV_BUNDLED=0)"), flush=True)
+    print(f"[trader_brain] priority: {sorted(PRIORITY_CHANNELS) or 'none'} judged first; the last "
+          f"{PRIORITY_RESERVE} judgements/day are kept for them (TRADER_BRAIN_PRIORITY / _PRIORITY_RESERVE)",
+          flush=True)
     print("[trader_brain] alerts: out-of-credit / failing streak → Telegram."
           + (check_credit() or " Credit warning off (set ANTHROPIC_CREDIT_USD + ANTHROPIC_CREDIT_SINCE)."),
           flush=True)
@@ -1919,7 +1952,7 @@ def run() -> None:
     while True:
         today = datetime.now(timezone.utc).date()
         if today != _day:
-            _day, _n_today, _usd_today, _capped_noted = today, 0, 0.0, False
+            _day, _n_today, _usd_today, _capped_noted, _reserve_noted = today, 0, 0.0, False, False
         if time.monotonic() - last_pb >= 60 and time.monotonic() >= _pause_until:
             last_pb = time.monotonic()
             try:
@@ -1931,6 +1964,8 @@ def run() -> None:
             work = [] if time.monotonic() < _pause_until else (
                 [("entry", c, v) for c, v in due_entry()] + [("bank", c, t) for c, t in due_bank()]
                 + [("plan", c, None) for c in due()])
+            prio = _priority_ids([c for _k, c, _v in work])
+            work.sort(key=lambda w: w[1] not in prio)          # stable: priority channel first
             for kind, call_id, ver in work:
                 if time.monotonic() < _pause_until:
                     break
@@ -1940,6 +1975,13 @@ def run() -> None:
                               f"none until UTC midnight", flush=True)
                         _capped_noted = True
                     break
+                if call_id not in prio and held_for_priority(_n_today, _usd_today):
+                    if not _reserve_noted:
+                        print(f"[trader_brain] {_n_today} judgements, ${_usd_today:.2f}: the last "
+                              f"{PRIORITY_RESERVE} are kept for {sorted(PRIORITY_CHANNELS)} — other channels "
+                              f"wait until UTC midnight", flush=True)
+                        _reserve_noted = True
+                    continue
                 _one(kind, call_id, tally, ver)
         except Exception as e:
             db.safe_rollback()
